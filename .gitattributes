@@ -1,0 +1,6 @@
+# Set default behavior to automatically normalize line endings
+* text=auto
+
+# Ensure shell scripts always use LF (crucial for Docker/Linux)
+*.sh text eol=lf
+*.py text eol=lf
