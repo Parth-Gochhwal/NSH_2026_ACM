@@ -196,3 +196,75 @@ def rtn_to_eci_batch(
     M = compute_rtn_matrix_batch(positions, velocities)  # (N, 3, 3)
     # Einstein summation:  ECI_i = M_ij · RTN_j  for each satellite
     return np.einsum("nij,nj->ni", M, delta_v_rtn)
+
+
+# ----------------------------------------------------------------------
+#  ECI to Geodetic (WGS84) for Visualization
+# ----------------------------------------------------------------------
+
+# WGS84 Ellipsoid
+WGS84_A = 6378.137  # Semi-major axis [km]
+WGS84_F = 1.0 / 298.257223563  # Flattening
+WGS84_E2 = 2 * WGS84_F - WGS84_F**2  # Eccentricity squared
+EARTH_ROTATION_RATE = 7.292115e-5  # rad/s
+
+
+def eci_to_geodetic_batch(
+    positions_eci: NDArray[np.float64],
+    sim_time: float,
+) -> NDArray[np.float64]:
+    """Convert a batch of ECI coordinates to Geodetic (Lat, Lon, Alt).
+
+    Uses the WGS84 coordinate system and iterative method for latitude.
+
+    Parameters
+    ----------
+    positions_eci : ndarray, shape (N, 3)
+        Satellite or debris positions in ECI [km].
+    sim_time : float
+        Simulation time in seconds from epoch (used to rotate Earth to ECEF).
+
+    Returns
+    -------
+    geodetic : ndarray, shape (N, 3)
+        [Latitude (deg), Longitude (deg), Altitude (km)]
+    """
+    # Sidereal angle (simplified Earth rotation from epoch)
+    theta = (EARTH_ROTATION_RATE * sim_time) % (2 * np.pi)
+
+    x = positions_eci[:, 0]
+    y = positions_eci[:, 1]
+    z = positions_eci[:, 2]
+
+    # Rotate ECI to ECEF (Earth-Centered, Earth-Fixed)
+    cos_t = np.cos(theta)
+    sin_t = np.sin(theta)
+    x_ecef = x * cos_t + y * sin_t
+    y_ecef = -x * sin_t + y * cos_t
+    z_ecef = z
+
+    # Iterative method to find Geodetic Latitude & Altitude
+    lon = np.arctan2(y_ecef, x_ecef)
+    p = np.sqrt(x_ecef**2 + y_ecef**2)
+
+    # Initial guess for latitude
+    lat = np.arctan2(z_ecef, p * (1.0 - WGS84_E2))
+
+    for _ in range(4):
+        N = WGS84_A / np.sqrt(1.0 - WGS84_E2 * np.sin(lat)**2)
+        lat = np.arctan2(z_ecef + N * WGS84_E2 * np.sin(lat), p)
+
+    N = WGS84_A / np.sqrt(1.0 - WGS84_E2 * np.sin(lat)**2)
+    alt = p / np.cos(lat) - N
+
+    lat_deg = np.degrees(lat)
+    lon_deg = np.degrees(lon)
+
+    return np.column_stack((lat_deg, lon_deg, alt))
+
+
+def eci_to_geodetic(position_eci: NDArray[np.float64], sim_time: float) -> tuple[float, float, float]:
+    """Convert a single ECI position to (Lat_deg, Lon_deg, Alt_km)."""
+    batch_pos = np.asarray(position_eci, dtype=np.float64).reshape(1, 3)
+    res = eci_to_geodetic_batch(batch_pos, sim_time)
+    return float(res[0, 0]), float(res[0, 1]), float(res[0, 2])
