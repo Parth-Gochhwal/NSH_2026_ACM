@@ -95,6 +95,23 @@ SIGNAL_DELAY_S: float = 10.0
 A burn cannot be scheduled earlier than sim_time + SIGNAL_DELAY_S."""
 
 # ──────────────────────────────────────────────────────────────────────
+#  Mission Planner Constants
+# ──────────────────────────────────────────────────────────────────────
+
+LOOKAHEAD_HORIZON_S: float = 86400.0
+"""Shadow propagator look-ahead horizon  [s]  (= 24 hours)."""
+
+LOOKAHEAD_STEP_S: float = 60.0
+"""Shadow propagator time step  [s]."""
+
+EVASION_MIN_DV_KMS: float = 0.001
+"""Minimum Transverse Δv for an evasion burn  [km/s]  (= 1 m/s)."""
+
+EVASION_MAX_DV_KMS: float = 0.010
+"""Maximum Transverse Δv for an evasion burn  [km/s]  (= 10 m/s).
+Kept below the 15 m/s hard limit to leave margin for recovery."""
+
+# ──────────────────────────────────────────────────────────────────────
 #  Convenience Derived Constants
 # ──────────────────────────────────────────────────────────────────────
 

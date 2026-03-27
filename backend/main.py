@@ -101,7 +101,7 @@ def _safe_burn_time(t: float) -> float:
 
 # Booklet Section 4.1 Implementation
 def _process_telemetry_ingestion(sim: SimulationManager, req: TelemetryIngestRequest) -> dict:
-    with sim._lock:
+    with sim._data_lock:
         processed, warnings = sim.ingest_telemetry_batch(req.timestamp, req.objects)
         return {
             "status": "ACK",
@@ -112,7 +112,7 @@ def _process_telemetry_ingestion(sim: SimulationManager, req: TelemetryIngestReq
 
 # Booklet Section 4.2 Implementation
 def _process_maneuver_schedule(sim: SimulationManager, req: ManeuverScheduleRequest) -> dict:
-    with sim._lock:
+    with sim._data_lock:
         status, validation = sim.queue_maneuver_sequence(req.satelliteId, req.maneuver_sequence)
         return {
             "status": status,
@@ -122,8 +122,8 @@ def _process_maneuver_schedule(sim: SimulationManager, req: ManeuverScheduleRequ
 
 # Booklet Section 4.3 Implementation
 def _process_simulate_step(sim: SimulationManager, req: SimulateStepRequest) -> dict:
-    with sim._lock:
-        collisions, maneuvers = sim.step_simulation(req.step_seconds)
+    collisions, maneuvers = sim.step_simulation(req.step_seconds)
+    with sim._data_lock:
         new_dt = sim.sim_start_dt + timedelta(seconds=sim.sim_time)
         return {
             "status": "STEP_COMPLETE",
@@ -135,7 +135,7 @@ def _process_simulate_step(sim: SimulationManager, req: SimulateStepRequest) -> 
 
 # Booklet Section 6.3 Implementation
 def _process_visualization_snapshot(sim: SimulationManager) -> dict:
-    with sim._lock:
+    with sim._data_lock:
         current_dt = sim.sim_start_dt + timedelta(seconds=sim.sim_time)
         timestamp_str = current_dt.isoformat().replace('+00:00', 'Z')
         
@@ -175,7 +175,7 @@ def _process_visualization_snapshot(sim: SimulationManager) -> dict:
 
 # Legacy implementations preserved for internal metrics
 def _snapshot_all_telemetry(sim: SimulationManager) -> list[dict]:
-    with sim._lock:
+    with sim._data_lock:
         return [
             {
                 "sat_id": sat.sat_id,
@@ -195,7 +195,7 @@ def _snapshot_all_telemetry(sim: SimulationManager) -> list[dict]:
         ]
 
 def _snapshot_debris(sim: SimulationManager) -> list[dict]:
-    with sim._lock:
+    with sim._data_lock:
         positions = sim.get_debris_positions()
         if positions is None:
             return []
