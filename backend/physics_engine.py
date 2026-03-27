@@ -35,10 +35,13 @@ Hackathon: National Space Hackathon 2026
 
 from __future__ import annotations
 
+import logging
 import numpy as np
 from numpy.typing import NDArray
 
 from backend.constants import MU_EARTH, R_EARTH, J2, J2_COEFF
+
+logger = logging.getLogger(__name__)
 
 
 class OrbitalMechanics:
@@ -76,13 +79,18 @@ class OrbitalMechanics:
         return arr, False
 
     @staticmethod
-    def two_body_acceleration(positions: NDArray[np.float64]) -> NDArray[np.float64]:
+    def two_body_acceleration(
+        positions: NDArray[np.float64],
+        r_mag: getattr(np, 'ndarray', None) = None,
+    ) -> NDArray[np.float64]:
         """Compute Keplerian two-body gravitational acceleration.
 
         Parameters
         ----------
         positions : ndarray, shape (N, 3)
             Position vectors in ECI  [km].
+        r_mag : ndarray, shape (N, 1), optional
+            Precomputed magnitude of position vectors.
 
         Returns
         -------
@@ -94,17 +102,26 @@ class OrbitalMechanics:
         ā = −(μ / |r|³) · r̄
         """
         # |r| for each object  →  (N, 1) for broadcasting
-        r_mag = np.linalg.norm(positions, axis=1, keepdims=True)  # (N, 1)
+        if r_mag is None:
+            r_mag = np.linalg.norm(positions, axis=1, keepdims=True)  # (N, 1)
         return -MU_EARTH / (r_mag**3) * positions
 
     @staticmethod
-    def j2_acceleration(positions: NDArray[np.float64]) -> NDArray[np.float64]:
+    def j2_acceleration(
+        positions: NDArray[np.float64],
+        r_sq: getattr(np, 'ndarray', None) = None,
+        r_mag: getattr(np, 'ndarray', None) = None,
+    ) -> NDArray[np.float64]:
         """Compute J2 zonal-harmonic perturbation acceleration.
 
         Parameters
         ----------
         positions : ndarray, shape (N, 3)
             Position vectors in ECI  [km].
+        r_sq : ndarray, shape (N,), optional
+            Precomputed squared norm of position vectors.
+        r_mag : ndarray, shape (N,), optional
+            Precomputed magnitude of position vectors.
 
         Returns
         -------
@@ -127,8 +144,11 @@ class OrbitalMechanics:
         y = positions[:, 1]  # (N,)
         z = positions[:, 2]  # (N,)
 
-        r_sq = np.sum(positions**2, axis=1)  # (N,)  |r|²
-        r_mag = np.sqrt(r_sq)  # (N,)  |r|
+        if r_sq is None:
+            r_sq = np.sum(positions**2, axis=1)  # (N,)  |r|²
+        if r_mag is None:
+            r_mag = np.sqrt(r_sq)  # (N,)  |r|
+            
         r5 = r_mag**5  # (N,)  |r|⁵
 
         z_sq_over_r_sq = z**2 / r_sq  # (N,)  z²/|r|²
@@ -155,9 +175,15 @@ class OrbitalMechanics:
         accel : ndarray, shape (N, 3)
             Total acceleration  [km/s²].
         """
+        r_sq = np.sum(positions**2, axis=1)
+        r_mag_1d = np.sqrt(r_sq)
+        r_mag_2d = r_mag_1d.reshape(-1, 1)
+
         return OrbitalMechanics.two_body_acceleration(
-            positions
-        ) + OrbitalMechanics.j2_acceleration(positions)
+            positions, r_mag=r_mag_2d
+        ) + OrbitalMechanics.j2_acceleration(
+            positions, r_sq=r_sq, r_mag=r_mag_1d
+        )
 
     # ------------------------------------------------------------------ #
     #  State derivatives
@@ -221,6 +247,11 @@ class OrbitalMechanics:
             Sₙ₊₁ = Sₙ + (Δt / 6) (k₁ + 2k₂ + 2k₃ + k₄)
         """
         s, was_1d = OrbitalMechanics._ensure_2d(states)
+        
+        assert s.shape[1] == 6, f"Expected state dimension 6, got {s.shape[1]}"
+        
+        if dt > 30.0:
+            logger.warning(f"rk4_step called with dt={dt} > 30.0; this compromises accuracy for J2 perturbations.")
 
         deriv = OrbitalMechanics.derivatives
 

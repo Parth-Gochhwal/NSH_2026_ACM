@@ -267,66 +267,60 @@ class ConjunctionManager:
 
         n_steps = int(horizon_s / dt)
 
-        # Combine both objects into a (2, 6) batch for efficient propagation
+        # 1. Trajectory Caching: Propagate once into a trajectory array
         combined = np.vstack([sat_state.reshape(1, 6), debris_state.reshape(1, 6)])
+        _, history = engine.propagate(combined, dt, n_steps, store_history=True)
 
-        min_dist = float("inf")
-        best_t = 0.0
-        best_step = 0
+        # 2. Find minimum distance in the pre-calculated coarse trajectory
+        diffs = history[:, 0, :3] - history[:, 1, :3]
+        dists = np.linalg.norm(diffs, axis=1)
+        best_idx = int(np.argmin(dists))
+        best_t_coarse = best_idx * dt
+        min_dist = float(dists[best_idx])
+        
+        # Determine local interval for bisection
+        idx_lo = max(0, best_idx - 1)
+        idx_hi = min(n_steps, best_idx + 1)
+        t_lo = idx_lo * dt
+        t_hi = idx_hi * dt
 
-        current = combined.copy()
-        for step in range(1, n_steps + 1):
-            current = engine.rk4_step(current, dt)
-            dist = float(np.linalg.norm(current[0, :3] - current[1, :3]))
-            if dist < min_dist:
-                min_dist = dist
-                best_t = step * dt
-                best_step = step
+        # 3. Bisection Refinement using the pre-calculated points
+        base_state = history[idx_lo]
+        best_state = history[best_idx]
+        best_t = best_t_coarse
 
-        # ── Bisection refinement ─────────────────────────────────────
-        # Narrow the interval  [best_t - dt,  best_t]
-        t_lo = max(0.0, (best_step - 1) * dt)
-        t_hi = best_step * dt
+        if t_hi > t_lo:
+            # Fixed integration step size to maintain numerical consistency
+            fixed_dt = (t_hi - t_lo) / (2 ** refine_steps)
+            
+            for _ in range(refine_steps):
+                t_mid = 0.5 * (t_lo + t_hi)
+                
+                # Propagate from the pre-calculated base point using fixed_dt
+                steps_lo = int(round((t_lo - idx_lo * dt) / fixed_dt))
+                steps_mid = int(round((t_mid - idx_lo * dt) / fixed_dt))
+                
+                state_lo = engine.propagate(base_state, dt=fixed_dt, steps=steps_lo)
+                state_mid = engine.propagate(base_state, dt=fixed_dt, steps=steps_mid)
+                
+                d_lo = float(np.linalg.norm(state_lo[0, :3] - state_lo[1, :3]))
+                d_mid = float(np.linalg.norm(state_mid[0, :3] - state_mid[1, :3]))
+                
+                if d_lo < d_mid:
+                    t_hi = t_mid
+                    if d_lo < min_dist:
+                        min_dist = d_lo
+                        best_t = t_lo
+                        best_state = state_lo
+                else:
+                    t_lo = t_mid
+                    if d_mid < min_dist:
+                        min_dist = d_mid
+                        best_t = t_mid
+                        best_state = state_mid
 
-        for _ in range(refine_steps):
-            t_mid = 0.5 * (t_lo + t_hi)
-            steps_lo = max(1, int(t_lo / dt))
-            steps_mid = max(1, int(t_mid / dt))
-
-            # Propagate from scratch to t_lo, t_mid, t_hi
-            state_lo = engine.propagate(
-                np.vstack([sat_state.reshape(1, 6), debris_state.reshape(1, 6)]),
-                dt=t_lo / max(steps_lo, 1) if steps_lo > 0 else dt,
-                steps=steps_lo,
-            )
-            state_mid = engine.propagate(
-                np.vstack([sat_state.reshape(1, 6), debris_state.reshape(1, 6)]),
-                dt=t_mid / max(steps_mid, 1),
-                steps=steps_mid,
-            )
-
-            d_lo = float(np.linalg.norm(state_lo[0, :3] - state_lo[1, :3]))
-            d_mid = float(np.linalg.norm(state_mid[0, :3] - state_mid[1, :3]))
-
-            if d_lo < d_mid:
-                t_hi = t_mid
-                if d_lo < min_dist:
-                    min_dist = d_lo
-                    best_t = t_lo
-            else:
-                t_lo = t_mid
-                if d_mid < min_dist:
-                    min_dist = d_mid
-                    best_t = t_mid
-
-        # ── Compute relative velocity at TCA ─────────────────────────
-        steps_final = max(1, int(best_t / dt))
-        final_states = engine.propagate(
-            np.vstack([sat_state.reshape(1, 6), debris_state.reshape(1, 6)]),
-            dt=best_t / steps_final,
-            steps=steps_final,
-        )
-        rel_vel = float(np.linalg.norm(final_states[0, 3:] - final_states[1, 3:]))
+        # Compute relative velocity at TCA
+        rel_vel = float(np.linalg.norm(best_state[0, 3:] - best_state[1, 3:]))
 
         return current_epoch + best_t, min_dist, rel_vel
 

@@ -4,25 +4,25 @@
 ============================================================
 
 [1/4] Generating 50 satellite + 10000 debris states...
-      Done in 0.067s
+      Done in 0.065s
 
 [2/4] Propagating all objects for 100 RK4 steps (dt=10.0s)...
-      Done in 0.538s  (1005000 state updates)
+      Done in 0.469s  (1005000 state updates)
 
 [3/4] Running conjunction screening (threshold = 0.1 km)...
       Done in 0.002s  (0 events detected)
 
 [4/4] Full pipeline: propagate + screen ├ù 100 steps...
-      Done in 0.868s  (0 total events)
+      Done in 0.722s  (0 total events)
 
 ============================================================
   RESULTS SUMMARY
 ============================================================
-  State generation      :    0.067s
-  Propagation only      :    0.538s
+  State generation      :    0.065s
+  Propagation only      :    0.469s
   Single screening      :    0.002s
-  Full pipeline (100x)  :    0.868s
+  Full pipeline (100x)  :    0.722s
   ----------------------------------
-  TOTAL                 :    1.476s
+  TOTAL                 :    1.259s
 
   PASS - Full pipeline completed within 60s budget

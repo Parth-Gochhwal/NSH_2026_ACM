@@ -120,6 +120,10 @@ class Satellite:
     status: SatelliteStatus = SatelliteStatus.NOMINAL
     burn_log: list[dict] = field(default_factory=list)
 
+    def __post_init__(self):
+        """Ensure state is a copied NumPy array of proper float64 dtype."""
+        self.state = np.array(self.state, copy=True, dtype=np.float64)
+
     # ---------------------------------------------------------------- #
     #  Properties
     # ---------------------------------------------------------------- #
@@ -222,6 +226,10 @@ class Satellite:
         # ── Guard: satellite status ──────────────────────────────────
         if self.status in (SatelliteStatus.EOL, SatelliteStatus.DEORBITED):
             return BurnResult.SATELLITE_EOL
+            
+        # ── Guard: chronological sanity ──────────────────────────────
+        if current_time < self.last_burn_time:
+            return BurnResult.COOLDOWN_VIOLATION
 
         # ── Guard: cooldown ──────────────────────────────────────────
         if not self.can_fire(current_time):
@@ -244,6 +252,8 @@ class Satellite:
         # ── Apply burn ───────────────────────────────────────────────
         self.state[3:] += delta_v_eci
         self.fuel_mass -= dm
+        # Clamp fuel to prevent floating-point negative values
+        self.fuel_mass = max(0.0, self.fuel_mass)
         self.last_burn_time = current_time
 
         # Log the burn
@@ -317,6 +327,10 @@ class Debris:
     debris_id: str
     state: NDArray[np.float64]
     epoch: float = 0.0
+
+    def __post_init__(self):
+        """Ensure state is a copied NumPy array of proper float64 dtype."""
+        self.state = np.array(self.state, copy=True, dtype=np.float64)
 
     @property
     def position(self) -> NDArray[np.float64]:

@@ -84,6 +84,7 @@ def compute_rtn_matrix(
 
     # T̂  —  transverse (completes right-handed triad)
     t_hat = np.cross(n_hat, r_hat)
+    t_hat = t_hat / np.linalg.norm(t_hat)
 
     # Columns: [R̂ | T̂ | N̂]
     return np.column_stack((r_hat, t_hat, n_hat))
@@ -167,6 +168,8 @@ def compute_rtn_matrix_batch(
 
     # T̂ = N̂ × R̂
     t_hat = np.cross(n_hat, r_hat)  # (N, 3)
+    t_mag = np.linalg.norm(t_hat, axis=1, keepdims=True)
+    t_hat = t_hat / t_mag
 
     # Stack into (N, 3, 3) — columns [R̂, T̂, N̂]
     matrices = np.stack((r_hat, t_hat, n_hat), axis=-1)  # (N, 3, 3)
