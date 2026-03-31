@@ -8,7 +8,7 @@ RESTful API for the Autonomous Constellation Manager providing:
   - ``POST /api/maneuver/schedule``   — Maneuver Scheduling API (Sec 4.2)
   - ``POST /api/simulate/step``       — Simulation Fast-Forward (Sec 4.3)
   - ``GET  /api/visualization/snapshot`` — Visualization API (Sec 6.3)
-  
+
   (Plus legacy/debug internal endpoints under /api/*)
 
 Lifecycle
@@ -65,6 +65,7 @@ from backend.simulation_manager import (
 #  Logging Configuration
 # ----------------------------------------------------------------------
 
+
 def _configure_logging() -> None:
     fmt = logging.Formatter(
         "%(asctime)s | %(name)-20s | %(levelname)-7s | %(message)s",
@@ -87,6 +88,7 @@ def _configure_logging() -> None:
     audit.setLevel(logging.INFO)
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
+
 _configure_logging()
 logger = logging.getLogger(__name__)
 
@@ -95,29 +97,33 @@ logger = logging.getLogger(__name__)
 #  Helpers — run under threading.Lock via asyncio.to_thread
 # ----------------------------------------------------------------------
 
+
 def _safe_burn_time(t: float) -> float:
     return -1.0 if t == float("-inf") else t
 
 
 # Booklet Section 4.1 Implementation
-def _process_telemetry_ingestion(sim: SimulationManager, req: TelemetryIngestRequest) -> dict:
+def _process_telemetry_ingestion(
+    sim: SimulationManager, req: TelemetryIngestRequest
+) -> dict:
     with sim._data_lock:
         processed, warnings = sim.ingest_telemetry_batch(req.timestamp, req.objects)
         return {
             "status": "ACK",
             "processed_count": processed,
-            "active_cdm_warnings": warnings
+            "active_cdm_warnings": warnings,
         }
 
 
 # Booklet Section 4.2 Implementation
-def _process_maneuver_schedule(sim: SimulationManager, req: ManeuverScheduleRequest) -> dict:
+def _process_maneuver_schedule(
+    sim: SimulationManager, req: ManeuverScheduleRequest
+) -> dict:
     with sim._data_lock:
-        status, validation = sim.queue_maneuver_sequence(req.satelliteId, req.maneuver_sequence)
-        return {
-            "status": status,
-            "validation": validation
-        }
+        status, validation = sim.queue_maneuver_sequence(
+            req.satelliteId, req.maneuver_sequence
+        )
+        return {"status": status, "validation": validation}
 
 
 # Booklet Section 4.3 Implementation
@@ -127,9 +133,9 @@ def _process_simulate_step(sim: SimulationManager, req: SimulateStepRequest) -> 
         new_dt = sim.sim_start_dt + timedelta(seconds=sim.sim_time)
         return {
             "status": "STEP_COMPLETE",
-            "new_timestamp": new_dt.isoformat().replace('+00:00', 'Z'),
+            "new_timestamp": new_dt.isoformat().replace("+00:00", "Z"),
             "collisions_detected": collisions,
-            "maneuvers_executed": maneuvers
+            "maneuvers_executed": maneuvers,
         }
 
 
@@ -137,20 +143,22 @@ def _process_simulate_step(sim: SimulationManager, req: SimulateStepRequest) -> 
 def _process_visualization_snapshot(sim: SimulationManager) -> dict:
     with sim._data_lock:
         current_dt = sim.sim_start_dt + timedelta(seconds=sim.sim_time)
-        timestamp_str = current_dt.isoformat().replace('+00:00', 'Z')
-        
+        timestamp_str = current_dt.isoformat().replace("+00:00", "Z")
+
         # Build Satellites
         sats = []
         for sat in sim.satellites.values():
             lat, lon, alt = eci_to_geodetic(sat.position, sim.sim_time)
-            sats.append({
-                "id": sat.sat_id,
-                "lat": round(lat, 4),
-                "lon": round(lon, 4),
-                "fuel_kg": round(sat.fuel_mass, 2),
-                "status": sat.status.name
-            })
-            
+            sats.append(
+                {
+                    "id": sat.sat_id,
+                    "lat": round(lat, 4),
+                    "lon": round(lon, 4),
+                    "fuel_kg": round(sat.fuel_mass, 2),
+                    "status": sat.status.name,
+                }
+            )
+
         # Build Flattened Debris Cloud
         positions_ecef = sim.get_debris_positions()
         debris_cloud = []
@@ -159,17 +167,19 @@ def _process_visualization_snapshot(sim: SimulationManager) -> dict:
             ids = list(sim.debris_ids)
             for i in range(len(ids)):
                 # [ID, Lat, Lon, Alt]
-                debris_cloud.append([
-                    ids[i],
-                    round(geodetic_batch[i, 0], 4),
-                    round(geodetic_batch[i, 1], 4),
-                    round(geodetic_batch[i, 2], 2)
-                ])
+                debris_cloud.append(
+                    [
+                        ids[i],
+                        round(geodetic_batch[i, 0], 4),
+                        round(geodetic_batch[i, 1], 4),
+                        round(geodetic_batch[i, 2], 2),
+                    ]
+                )
 
         return {
             "timestamp": timestamp_str,
             "satellites": sats,
-            "debris_cloud": debris_cloud
+            "debris_cloud": debris_cloud,
         }
 
 
@@ -194,6 +204,7 @@ def _snapshot_all_telemetry(sim: SimulationManager) -> list[dict]:
             for sat in sim.satellites.values()
         ]
 
+
 def _snapshot_debris(sim: SimulationManager) -> list[dict]:
     with sim._data_lock:
         positions = sim.get_debris_positions()
@@ -211,19 +222,28 @@ def _snapshot_debris(sim: SimulationManager) -> list[dict]:
 #  Application Lifespan
 # ----------------------------------------------------------------------
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("=== Project AETHER API starting ===")
     satellites, debris_states, debris_ids = create_default_constellation(
-        n_sats=50, n_debris=10_000, seed=2026,
+        n_sats=50,
+        n_debris=10_000,
+        seed=2026,
     )
     sim = SimulationManager.get_instance()
     sim.init_constellation(satellites, debris_states, debris_ids)
+
+    sim.auto_tick = True
+
     await sim.start()
-    
+
     logger.info(
         "Simulation running: %d satellites, %d debris, dt=%.1fs, auto_tick=%s",
-        len(satellites), len(debris_ids), sim.dt, sim.auto_tick,
+        len(satellites),
+        len(debris_ids),
+        sim.dt,
+        sim.auto_tick,
     )
 
     yield  # app runs here
@@ -258,6 +278,7 @@ app.add_middleware(GZipMiddleware, minimum_size=500)
 # ======================================================================
 #  Booklet API Endpoints
 # ======================================================================
+
 
 @app.post(
     "/api/telemetry",
@@ -316,6 +337,22 @@ async def api_visualization_snapshot():
 #  Internal Legacy Endpoints (For UI / Metrics)
 # ======================================================================
 
+
+@app.get(
+    "/api/sim/status", tags=["Dashboard"], summary="Simulation status for dashboard"
+)
+async def api_sim_status():
+    """Return simulation status snapshot for the Orbital Insight Dashboard."""
+    sim = SimulationManager.get_instance()
+    status = await asyncio.to_thread(lambda: sim.get_sim_status())
+    return status
+
+
 @app.get("/", tags=["Health"], summary="Health check")
 async def health_check():
-    return {"status": "operational", "project": "AETHER", "team": "Win.exe", "version": "Booklet Compliant"}
+    return {
+        "status": "operational",
+        "project": "AETHER",
+        "team": "Win.exe",
+        "version": "Booklet Compliant",
+    }

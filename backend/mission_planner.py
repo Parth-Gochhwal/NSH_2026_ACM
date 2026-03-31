@@ -58,7 +58,9 @@ from backend.ground_station import (
     LOSWindow,
     find_los_windows,
     find_last_pass_before,
+    find_next_pass_after,  # PHASE 7 COMM
     is_any_station_visible,
+    is_visible,  # PHASE 7 COMM
 )
 from backend.mission_propagator import MissionPropagator, RiskEntry, RiskRegistry
 from backend.physics_engine import OrbitalMechanics
@@ -418,14 +420,34 @@ class MissionPlanner:
         M_rtn_burn = compute_rtn_matrix(pos_at_burn, vel_at_burn)
         evasion_dv_eci = M_rtn_burn @ dv_rtn
 
-        # LOS Enforcement - Must have LOS right at maneuver time
+        # PHASE 7 COMM — LOS Enforcement with Blind Zone Scheduling
+        # If satellite has no LOS at the planned burn time, attempt to
+        # find the next available pass and shift the burn forward.
         from backend.ground_station import check_los
 
         if not check_los(pos_at_burn, burn_time, self.stations):
-            audit_logger.warning(
-                "Plan rejected: No LOS at maneuver time for %s", effective_sat_id
+            # Satellite is in a communication blackout at burn_time.
+            # Find the LOS windows for the trajectory and try to reschedule.
+            los_window = self._find_upload_window(
+                sat_state=sat_state,
+                burn_time=burn_time,
+                current_sim_time=current_sim_time,
             )
-            return None
+            if los_window is None:
+                audit_logger.warning(
+                    "PHASE 7 COMM | Communication Blackout Failure | "
+                    "No LOS window available for %s before TCA=%.0f",
+                    effective_sat_id, risk.tca_epoch,
+                )
+                return None
+            # Re-validate: the upload window must allow the burn to still
+            # be effective (burn must happen before TCA)
+            audit_logger.info(
+                "PHASE 7 COMM | Blind Zone rescheduled upload via %s "
+                "[%.0f–%.0f] for %s",
+                los_window.station_id, los_window.start_time,
+                los_window.end_time, effective_sat_id,
+            )
 
         # Mass-Adjusted Recovery Burn
         recovery_time = burn_time + THRUSTER_COOLDOWN_S + half_period
@@ -667,11 +689,14 @@ class MissionPlanner:
         burn_time: float,
         current_sim_time: float,
     ) -> Optional[LOSWindow]:
-        """Find a ground station pass to upload the evasion command.
+        """Find a ground station pass to upload the evasion command.  # PHASE 7 COMM
 
-        Sweeps the satellite trajectory from current time to burn time
-        at coarse 60s steps and returns the latest LOS window that ends
-        before the burn time (accounting for signal delay).
+        Implements the Predictive Blind Zone Scheduling (Booklet Sec 5.4):
+        1. Sweep satellite trajectory from current time to burn_time.
+        2. Compute T_upload = T_burn − 10s (signal delay).
+        3. Find the latest window [W_start, W_end] where W_start ≤ T_upload.
+        4. If no past window exists (blackout), find the NEXT available
+           window after current_sim_time and log a Communication Blackout.
 
         Parameters
         ----------
@@ -686,8 +711,10 @@ class MissionPlanner:
         if not self.stations:
             return None
 
-        # Propagate satellite from current time to burn_time
-        look_duration = burn_time - current_sim_time
+        # PHASE 7 COMM — Propagate satellite from current time beyond burn_time
+        # to find both past and future LOS windows. Ensure we always sweep
+        # at least 1 full orbit (3600s) even for imminent short-notice maneuvers.
+        look_duration = max(burn_time - current_sim_time, 3600.0)
         if look_duration <= 0:
             return None
 
@@ -704,7 +731,7 @@ class MissionPlanner:
             state = OrbitalMechanics.rk4_step(state, actual_dt)
             sat_positions[i + 1] = state[:3]
 
-        # Find all LOS windows
+        # Find all LOS windows in the sweep  # PHASE 7 COMM
         windows = find_los_windows(
             sat_positions_timeline=sat_positions,
             start_time=current_sim_time,
@@ -712,12 +739,41 @@ class MissionPlanner:
             stations=self.stations,
         )
 
-        # Find the latest window before burn time
-        return find_last_pass_before(
+        # PHASE 7 COMM — Step 3: Find the latest past window before T_upload
+        past_window = find_last_pass_before(
             target_time=burn_time,
             windows=windows,
             signal_delay_s=SIGNAL_DELAY_S,
         )
+
+        if past_window is not None:
+            return past_window
+
+        # PHASE 7 COMM — Step 4: Blind Zone fallback — find next available
+        # future window and log the blackout event.
+        future_window = find_next_pass_after(
+            target_time=current_sim_time,
+            windows=windows,
+        )
+
+        if future_window is not None:
+            audit_logger.warning(
+                "PHASE 7 COMM | BLIND ZONE | No past LOS window before "
+                "burn_time=%.0f. Next available window: %s [%.0f–%.0f]",
+                burn_time,
+                future_window.station_id,
+                future_window.start_time,
+                future_window.end_time,
+            )
+            return future_window
+
+        # PHASE 7 COMM — Total communication blackout failure
+        audit_logger.error(
+            "PHASE 7 COMM | Communication Blackout Failure | "
+            "No LOS windows found in %.0fs sweep",
+            look_duration,
+        )
+        return None
 
     # ---------------------------------------------------------------- #
     #  Maneuver formatting

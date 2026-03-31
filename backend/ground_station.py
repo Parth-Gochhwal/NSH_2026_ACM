@@ -367,12 +367,92 @@ def find_last_pass_before(
 
 
 # ──────────────────────────────────────────────────────────────────────
-#  CSV loading
+#  PHASE 7 COMM — Hardcoded Ground Station Registry (Booklet Sec 5.5.1)
+# ──────────────────────────────────────────────────────────────────────
+
+# Booklet-mandated stations as source of truth.  Used as fallback when
+# the CSV file is unavailable (e.g. inside a Docker scratch container).
+
+_BOOKLET_STATIONS: list[dict] = [
+    {"station_id": "GS-001", "name": "Bengaluru",      "lat_deg": 13.0333,  "lon_deg": 77.5167,  "elevation_m": 820,  "min_elevation_deg": 5.0},
+    {"station_id": "GS-002", "name": "Svalbard",       "lat_deg": 78.2297,  "lon_deg": 15.4077,  "elevation_m": 400,  "min_elevation_deg": 5.0},
+    {"station_id": "GS-003", "name": "Goldstone",      "lat_deg": 35.4266,  "lon_deg": -116.8900,"elevation_m": 1000, "min_elevation_deg": 10.0},
+    {"station_id": "GS-004", "name": "Punta_Arenas",   "lat_deg": -53.1500, "lon_deg": -70.9167, "elevation_m": 30,   "min_elevation_deg": 5.0},
+    {"station_id": "GS-005", "name": "IIT_Delhi",      "lat_deg": 28.5450,  "lon_deg": 77.1926,  "elevation_m": 225,  "min_elevation_deg": 15.0},
+    {"station_id": "GS-006", "name": "McMurdo",        "lat_deg": -77.8463, "lon_deg": 166.6682, "elevation_m": 10,   "min_elevation_deg": 5.0},
+]
+
+
+def get_default_stations() -> list[GroundStation]:
+    """Return the 6 booklet-mandated ground stations (hardcoded).  # PHASE 7 COMM
+
+    This is the canonical station registry.  ``load_ground_stations``
+    tries the CSV first and falls back here automatically.
+    """
+    return [GroundStation(**cfg) for cfg in _BOOKLET_STATIONS]
+
+
+# ──────────────────────────────────────────────────────────────────────
+#  PHASE 7 COMM — Geometric LOS Gate (single-station)
+# ──────────────────────────────────────────────────────────────────────
+
+def is_visible(
+    sat_eci: NDArray[np.float64],
+    sim_time: float,
+    station: GroundStation,
+) -> bool:
+    """Geometric Line-of-Sight gate for a single station.  # PHASE 7 COMM
+
+    Steps (Booklet Sec 5.4):
+    1. Station ECEF → ECI via sidereal rotation.
+    2. Topocentric range ρ = r_sat − r_gs.
+    3. sin(ε) = (ρ · n_gs) / |ρ|.
+    4. Return True iff ε ≥ station.min_elevation_deg.
+    """
+    elev = compute_elevation_angle(station, sat_eci, sim_time)
+    return float(elev) >= station.min_elevation_deg
+
+
+# ──────────────────────────────────────────────────────────────────────
+#  PHASE 7 COMM — Forward-looking pass search for Blind Zone fallback
+# ──────────────────────────────────────────────────────────────────────
+
+def find_next_pass_after(
+    target_time: float,
+    windows: list[LOSWindow],
+) -> Optional[LOSWindow]:
+    """Find the *earliest* LOS window that starts at or after ``target_time``.  # PHASE 7 COMM
+
+    Used by the Blind Zone scheduler when the satellite is currently in
+    a blackout and no *past* window is available.  The planner will
+    attempt to use this future window to upload the command, adjusting
+    the burn time accordingly.
+
+    Parameters
+    ----------
+    target_time : float
+        Simulation time from which to search forward [s].
+    windows : list[LOSWindow]
+        Sorted list of LOS windows (ascending by start_time).
+
+    Returns
+    -------
+    window : LOSWindow or None
+        The first qualifying future window, or None.
+    """
+    for w in windows:
+        if w.start_time >= target_time:
+            return w
+    return None
+
+
+# ──────────────────────────────────────────────────────────────────────
+#  CSV loading (with hardcoded fallback)
 # ──────────────────────────────────────────────────────────────────────
 
 
 def load_ground_stations(csv_path: Optional[str] = None) -> list[GroundStation]:
-    """Load ground stations from the booklet-specified CSV.
+    """Load ground stations from CSV, falling back to hardcoded registry.
 
     Parameters
     ----------
@@ -385,22 +465,24 @@ def load_ground_stations(csv_path: Optional[str] = None) -> list[GroundStation]:
     stations : list[GroundStation]
     """
     if csv_path is None:
-        # Resolve relative to project root (parent of backend/)
         project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         csv_path = os.path.join(project_root, "data", "ground_stations.csv")
 
-    stations: list[GroundStation] = []
-    with open(csv_path, newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            gs = GroundStation(
-                station_id=row["Station_ID"].strip(),
-                name=row["Station_Name"].strip(),
-                lat_deg=float(row["Latitude"]),
-                lon_deg=float(row["Longitude"]),
-                elevation_m=float(row["Elevation_m"]),
-                min_elevation_deg=float(row["Min_Elevation_Angle_deg"]),
-            )
-            stations.append(gs)
-
-    return stations
+    try:
+        stations: list[GroundStation] = []
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                gs = GroundStation(
+                    station_id=row["Station_ID"].strip(),
+                    name=row["Station_Name"].strip(),
+                    lat_deg=float(row["Latitude"]),
+                    lon_deg=float(row["Longitude"]),
+                    elevation_m=float(row["Elevation_m"]),
+                    min_elevation_deg=float(row["Min_Elevation_Angle_deg"]),
+                )
+                stations.append(gs)
+        return stations
+    except (FileNotFoundError, KeyError):
+        # PHASE 7 COMM — fallback to hardcoded booklet stations
+        return get_default_stations()
