@@ -25,7 +25,7 @@ COPY . .
 
 # Build the frontend
 WORKDIR /app/frontend
-RUN npm ci --omit=dev && npm run build
+RUN npm install && npm run build && npm prune --omit=dev
 
 # Finalize setup
 WORKDIR /app

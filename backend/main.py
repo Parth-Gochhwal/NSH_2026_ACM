@@ -42,7 +42,8 @@ import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from backend.constants import MAX_DELTA_V_KMS, SIGNAL_DELAY_S
 from backend.frame_utils import rtn_to_eci, eci_to_geodetic_batch, eci_to_geodetic
@@ -277,12 +278,6 @@ app.add_middleware(
 )
 app.add_middleware(GZipMiddleware, minimum_size=500)
 
-# Serve built frontend if available (Docker production)
-if os.path.exists("frontend/dist"):
-    from fastapi.staticfiles import StaticFiles
-    app.mount("/static", StaticFiles(directory="frontend/dist", html=True), name="static")
-
-
 # ======================================================================
 #  Booklet API Endpoints
 # ======================================================================
@@ -356,11 +351,132 @@ async def api_sim_status():
     return status
 
 
-@app.get("/", tags=["Health"], summary="Health check")
-async def health_check():
-    return {
-        "status": "operational",
-        "project": "AETHER",
-        "team": "Win.exe",
-        "version": "Booklet Compliant",
-    }
+# ======================================================================
+#  Dashboard API Endpoints
+# ======================================================================
+
+
+@app.get(
+    "/api/dashboard/metrics",
+    tags=["Dashboard"],
+    summary="Comprehensive dashboard metrics",
+)
+async def api_dashboard_metrics():
+    """Fleet-wide metrics: fuel, uptime, conjunction history, decision engine stats."""
+    sim = SimulationManager.get_instance()
+    return await asyncio.to_thread(lambda: sim.get_dashboard_metrics())
+
+
+@app.get(
+    "/api/dashboard/conjunctions",
+    tags=["Dashboard"],
+    summary="Active conjunction alerts",
+)
+async def api_dashboard_conjunctions():
+    """Real-time conjunction events for the alert feed."""
+    sim = SimulationManager.get_instance()
+    return await asyncio.to_thread(lambda: sim.get_conjunction_alerts())
+
+
+@app.get(
+    "/api/dashboard/maneuvers",
+    tags=["Dashboard"],
+    summary="Recent maneuver history",
+)
+async def api_dashboard_maneuvers():
+    """Chronological log of executed maneuvers."""
+    sim = SimulationManager.get_instance()
+    return await asyncio.to_thread(lambda: sim.get_maneuver_log())
+
+
+@app.get(
+    "/api/dashboard/decisions",
+    tags=["Dashboard"],
+    summary="Decision engine log",
+)
+async def api_dashboard_decisions():
+    """Recent decisions with explainability data."""
+    sim = SimulationManager.get_instance()
+    return await asyncio.to_thread(lambda: sim.get_recent_decisions())
+
+
+@app.get(
+    "/api/visualization/snapshot3d",
+    tags=["Dashboard"],
+    summary="Enhanced 3D visualization snapshot with ECI data",
+)
+async def api_visualization_snapshot3d():
+    """Returns ECI positions/velocities for 3D rendering plus dashboard data."""
+    sim = SimulationManager.get_instance()
+
+    def _build_3d():
+        with sim._data_lock:
+            current_dt = sim.sim_start_dt + timedelta(seconds=sim.sim_time)
+            timestamp_str = current_dt.isoformat().replace("+00:00", "Z")
+
+            sats = []
+            for sat in sim.satellites.values():
+                sats.append({
+                    "id": sat.sat_id,
+                    "pos": [round(float(x), 3) for x in sat.position],
+                    "vel": [round(float(x), 6) for x in sat.velocity],
+                    "fuel_kg": round(sat.fuel_mass, 2),
+                    "fuel_pct": round(sat.fuel_fraction * 100, 1),
+                    "status": sat.status.name,
+                    "is_eol": sat.is_eol,
+                    "in_box": sat.is_in_station_keeping_box(),
+                    "burns": len(sat.burn_log),
+                    "dist_to_slot": round(sat.distance_to_slot() or 0, 2),
+                    "last_burn": round(sat.last_burn_time, 1) if sat.last_burn_time > -1e8 else None,
+                })
+
+            # Debris as flat float array for efficient transfer
+            debris_positions = []
+            if sim.debris_states is not None:
+                # Send only positions (3 floats per debris) for 3D rendering
+                pos = sim.debris_states[:, :3]
+                debris_positions = pos.ravel().tolist()
+
+            conjunctions = [
+                evt.to_dict() for evt in sim.active_conjunctions[:20]
+            ]
+
+            return {
+                "timestamp": timestamp_str,
+                "sim_time": round(sim.sim_time, 1),
+                "satellites": sats,
+                "debris_positions": debris_positions,
+                "debris_count": len(sim.debris_ids),
+                "conjunctions": conjunctions,
+                "active_conjunctions": len(sim.active_conjunctions),
+                "tick_count": sim.tick_count,
+            }
+
+    return await asyncio.to_thread(_build_3d)
+
+
+# Mount frontend SPA LAST (catch-all for client-side routing)
+frontend_path = os.path.join(os.getcwd(), "frontend", "dist")
+
+if os.path.exists(frontend_path):
+    assets_path = os.path.join(frontend_path, "assets")
+
+    if os.path.exists(assets_path):
+        app.mount("/assets", StaticFiles(directory=assets_path), name="assets")
+
+    @app.get("/")
+    def serve_frontend():
+        return FileResponse(os.path.join(frontend_path, "index.html"))
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        return FileResponse(os.path.join(frontend_path, "index.html"))
+else:
+    @app.get("/", tags=["Health"], summary="Health check")
+    async def health_check():
+        return {
+            "status": "operational",
+            "project": "AETHER",
+            "team": "Win.exe",
+            "version": "Booklet Compliant",
+        }

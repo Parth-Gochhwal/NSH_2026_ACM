@@ -47,6 +47,7 @@ from backend.constants import (
     THRUSTER_COOLDOWN_S,
 )
 from backend.conjunction_manager import ConjunctionEvent, ConjunctionManager
+from backend.decision_engine import DecisionEngine
 from backend.frame_utils import rtn_to_eci
 from backend.ground_station import load_ground_stations
 from backend.mission_planner import MissionPlanner, PlannedManeuver
@@ -170,6 +171,16 @@ class SimulationManager:
         self._sat_ids_ordered: list[str] = []
         self._sat_state_cache: Optional[NDArray[np.float64]] = None
         self._combined_cache: Optional[NDArray[np.float64]] = None
+
+        # ── Dashboard Metrics ────────────────────────────────────────
+        self.decision_engine = DecisionEngine()
+        self.fuel_history: list[dict] = []           # {sim_time, avg_fuel, min_fuel, sats_data}
+        self.maneuver_history: list[dict] = []       # structured maneuver records
+        self.conjunction_history: list[dict] = []    # {sim_time, count, closest}
+        self.uptime_history: list[dict] = []         # {sim_time, pct_in_box}
+        self._metrics_interval_ticks: int = 30       # snapshot metrics every 30 ticks (300s)
+        self._total_maneuvers_executed: int = 0
+        self._total_conjunctions_detected: int = 0
 
         # Concurrency — threading.RLock for cross-thread safety and re-entrancy
         # (NumPy releases the GIL, keeping the event loop responsive)
@@ -487,6 +498,12 @@ class SimulationManager:
         # 6. Advance clock
         self.sim_time += self.dt
         self.tick_count += 1
+
+        # 7. Dashboard metrics snapshot (every N ticks)
+        if self.tick_count % self._metrics_interval_ticks == 0:
+            self._snapshot_metrics()
+
+        self._total_maneuvers_executed += maneuvers_executed
         return maneuvers_executed
 
     def step_simulation(self, step_seconds: float) -> tuple[int, int]:
@@ -759,6 +776,122 @@ class SimulationManager:
             if self.debris_states is None:
                 return None
             return self.debris_states[:, :3]
+
+    def _snapshot_metrics(self) -> None:
+        """Capture dashboard metrics at current tick."""
+        if not self.satellites:
+            return
+
+        sat_list = list(self.satellites.values())
+        fuel_values = [s.fuel_mass for s in sat_list]
+        avg_fuel = sum(fuel_values) / len(fuel_values)
+        min_fuel = min(fuel_values)
+
+        self.fuel_history.append({
+            "sim_time": round(self.sim_time, 1),
+            "avg_fuel": round(avg_fuel, 2),
+            "min_fuel": round(min_fuel, 2),
+            "total_fuel": round(sum(fuel_values), 2),
+        })
+
+        # Uptime: percentage of satellites in station-keeping box
+        in_box = sum(1 for s in sat_list
+                     if s.is_in_station_keeping_box() is True)
+        pct = round(100.0 * in_box / len(sat_list), 1)
+        self.uptime_history.append({
+            "sim_time": round(self.sim_time, 1),
+            "pct_in_box": pct,
+            "in_box": in_box,
+            "total": len(sat_list),
+        })
+
+        # Conjunction count
+        n_conj = len(self.active_conjunctions)
+        self._total_conjunctions_detected += n_conj
+        closest = (
+            round(self.active_conjunctions[0].miss_distance_km, 4)
+            if self.active_conjunctions else None
+        )
+        self.conjunction_history.append({
+            "sim_time": round(self.sim_time, 1),
+            "count": n_conj,
+            "closest_km": closest,
+        })
+
+        # Trim histories to last 500 entries
+        for hist in (self.fuel_history, self.uptime_history, self.conjunction_history):
+            if len(hist) > 500:
+                del hist[:len(hist) - 500]
+
+    def get_dashboard_metrics(self) -> dict:
+        """Return comprehensive dashboard metrics."""
+        with self._data_lock:
+            sat_list = list(self.satellites.values())
+            fuel_data = []
+            for s in sat_list:
+                fuel_data.append({
+                    "id": s.sat_id,
+                    "fuel_kg": round(s.fuel_mass, 2),
+                    "fuel_pct": round(s.fuel_fraction * 100, 1),
+                    "status": s.status.name,
+                    "is_eol": s.is_eol,
+                    "burns": len(s.burn_log),
+                    "in_box": s.is_in_station_keeping_box(),
+                    "dist_to_slot": round(s.distance_to_slot() or 0, 2),
+                })
+
+            in_box = sum(1 for d in fuel_data if d["in_box"] is True)
+            total = len(fuel_data)
+
+            return {
+                "sim_time": self.sim_time,
+                "tick_count": self.tick_count,
+                "satellites": fuel_data,
+                "fleet_summary": {
+                    "total": total,
+                    "nominal": sum(1 for d in fuel_data if d["status"] == "NOMINAL"),
+                    "maneuvering": sum(1 for d in fuel_data if d["status"] == "MANEUVERING"),
+                    "eol": sum(1 for d in fuel_data if d["is_eol"]),
+                    "in_box": in_box,
+                    "uptime_pct": round(100.0 * in_box / total, 1) if total > 0 else 0,
+                    "avg_fuel_kg": round(sum(d["fuel_kg"] for d in fuel_data) / total, 2) if total else 0,
+                },
+                "total_maneuvers": self._total_maneuvers_executed,
+                "total_conjunctions": self._total_conjunctions_detected,
+                "active_conjunctions": len(self.active_conjunctions),
+                "decision_engine": self.decision_engine.get_metrics(),
+                "fuel_history": self.fuel_history[-100:],
+                "uptime_history": self.uptime_history[-100:],
+                "conjunction_history": self.conjunction_history[-100:],
+            }
+
+    def get_conjunction_alerts(self) -> list[dict]:
+        """Return active conjunction events for the dashboard."""
+        with self._data_lock:
+            alerts = []
+            for evt in self.active_conjunctions:
+                alerts.append(evt.to_dict())
+            return alerts
+
+    def get_maneuver_log(self) -> list[dict]:
+        """Return recent maneuver history for the dashboard."""
+        with self._data_lock:
+            log = []
+            for sat in self.satellites.values():
+                for burn in sat.burn_log[-10:]:
+                    log.append({
+                        "sat_id": sat.sat_id,
+                        "time": burn["time"],
+                        "delta_v_mag_kms": burn["delta_v_mag_kms"],
+                        "fuel_consumed_kg": burn["fuel_consumed_kg"],
+                        "fuel_remaining_kg": burn["fuel_remaining_kg"],
+                    })
+            log.sort(key=lambda x: x["time"], reverse=True)
+            return log[:100]
+
+    def get_recent_decisions(self) -> list[dict]:
+        """Return recent decision engine records."""
+        return self.decision_engine.get_recent_decisions(50)
 
     def get_sim_status(self) -> dict:
         """Return simulation status snapshot."""

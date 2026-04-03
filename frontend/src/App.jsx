@@ -1,68 +1,106 @@
 /**
- * App — Root layout for the AETHER Orbital Insight Dashboard.
- * Grid layout: StatusBar (top) + GroundTrackMap (center) + FleetPanel (right)
- *              BullseyePlot + FuelGauges/EfficiencyChart + ManeuverTimeline (bottom)
+ * App — Root layout for the AETHER Orbital Insight Visualizer.
+ *
+ * Full-viewport Three.js 3D scene with floating glassmorphism panels:
+ *   - StatusBar (top) — mission clock + telemetry
+ *   - FleetPanel (left) — satellite list + conjunction alerts
+ *   - SatelliteInfoPanel + MetricsPanel (right)
+ *   - BullseyePlot + FuelGauges + ChartsPanel + ManeuverTimeline (bottom)
  */
 
-import React, { useState, useCallback } from 'react';
-import { useSnapshot } from './hooks/useSnapshot';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { fetchSnapshot3D, fetchDashboardMetrics, fetchManeuvers } from './api/client';
+import OrbitalScene from './components/OrbitalScene';
 import StatusBar from './components/StatusBar';
-import GroundTrackMap from './components/GroundTrackMap';
 import FleetPanel from './components/FleetPanel';
+import SatelliteInfoPanel from './components/SatelliteInfoPanel';
+import ConjunctionPanel from './components/ConjunctionPanel';
+import MetricsPanel from './components/MetricsPanel';
 import BullseyePlot from './components/BullseyePlot';
 import FuelGauges from './components/FuelGauges';
-import EfficiencyChart from './components/EfficiencyChart';
+import ChartsPanel from './components/ChartsPanel';
 import ManeuverTimeline from './components/ManeuverTimeline';
 
+const POLL_3D_MS = 2000;
+const POLL_METRICS_MS = 5000;
+
 export default function App() {
-  const { data, error, loading, interpRef } = useSnapshot(2000);
+  const [data, setData] = useState(null);
+  const [metrics, setMetrics] = useState(null);
+  const [maneuvers, setManeuvers] = useState([]);
+  const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(true);
   const [selectedSatId, setSelectedSatId] = useState(null);
+
+  // Poll 3D snapshot
+  useEffect(() => {
+    let active = true;
+
+    const poll = async () => {
+      try {
+        const snapshot = await fetchSnapshot3D();
+        if (active) {
+          setData(snapshot);
+          setError(null);
+          setLoading(false);
+        }
+      } catch (err) {
+        if (active) {
+          setError(err.message);
+          setLoading(false);
+        }
+      }
+    };
+
+    poll();
+    const id = setInterval(poll, POLL_3D_MS);
+    return () => { active = false; clearInterval(id); };
+  }, []);
+
+  // Poll dashboard metrics (slower)
+  useEffect(() => {
+    let active = true;
+
+    const poll = async () => {
+      try {
+        const [m, mnvr] = await Promise.all([
+          fetchDashboardMetrics(),
+          fetchManeuvers(),
+        ]);
+        if (active) {
+          setMetrics(m);
+          setManeuvers(mnvr);
+        }
+      } catch {
+        // Silently ignore dashboard metric failures
+      }
+    };
+
+    poll();
+    const id = setInterval(poll, POLL_METRICS_MS);
+    return () => { active = false; clearInterval(id); };
+  }, []);
 
   const handleSelectSat = useCallback((id) => {
     setSelectedSatId(prev => prev === id ? null : id);
   }, []);
 
+  // Loading screen
   if (loading && !data) {
     return (
-      <div style={{
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        height: '100vh',
-        background: '#0B0E14',
-        color: '#00D4FF',
-        fontFamily: '"JetBrains Mono", monospace',
-        fontSize: '14px',
-        flexDirection: 'column',
-        gap: '16px',
-      }}>
-        <div style={{
-          width: '40px', height: '40px', border: '2px solid #2A3142',
-          borderTopColor: '#00D4FF', borderRadius: '50%',
-          animation: 'spin 1s linear infinite',
-        }} />
-        <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
-        AETHER · Establishing Uplink...
+      <div className="loading-screen">
+        <div className="loading-spinner" />
+        <span>AETHER · Establishing Uplink...</span>
       </div>
     );
   }
 
+  // Error screen (but keep trying if we have old data)
   if (error && !data) {
     return (
-      <div style={{
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        height: '100vh',
-        background: '#0B0E14',
-        color: '#FF3D5A',
-        fontFamily: '"JetBrains Mono", monospace',
-        fontSize: '13px',
-        flexDirection: 'column',
-        gap: '12px',
-      }}>
-        <span style={{ fontSize: '24px' }}>⚠</span>
-        UPLINK FAILURE: {error}
+      <div className="loading-screen" style={{ color: '#FF3D5A' }}>
+        <span style={{ fontSize: '28px' }}>⚠</span>
+        <span>UPLINK FAILURE: {error}</span>
         <span style={{ color: '#5A6478', fontSize: '11px' }}>
           Ensure backend is running on 127.0.0.1:8000
         </span>
@@ -70,34 +108,72 @@ export default function App() {
     );
   }
 
-  return (
-    <div className="app-root">
-      <StatusBar data={data} fps={60} />
+  // Find selected satellite data
+  const selectedSat = data?.satellites?.find(s => s.id === selectedSatId) || null;
 
-      <GroundTrackMap
+  return (
+    <div className="app-root" id="app-root">
+      {/* 3D Scene (full viewport behind everything) */}
+      <OrbitalScene
         data={data}
         selectedId={selectedSatId}
         onSelect={handleSelectSat}
-        interpRef={interpRef}
       />
 
-      <FleetPanel
-        satellites={data?.satellites}
-        selectedId={selectedSatId}
-        onSelect={handleSelectSat}
-      />
+      {/* Floating overlay panels */}
+      <div className="overlay-panels">
+        {/* ── Top: Status Bar ── */}
+        <StatusBar data={data} metrics={metrics} />
 
-      <div className="bottom-area">
-        <BullseyePlot
-          satellites={data?.satellites}
-          debrisCloud={data?.debris_cloud}
-          selectedId={selectedSatId}
-        />
-        <div style={{ display: 'grid', gridTemplateRows: '1fr 1fr', gap: '1px', background: 'var(--border)' }}>
-          <FuelGauges satellites={data?.satellites} />
-          <EfficiencyChart satellites={data?.satellites} timestamp={data?.timestamp} />
+        {/* ── Left: Fleet + Conjunctions ── */}
+        <div className="left-panels">
+          <FleetPanel
+            satellites={data?.satellites}
+            selectedId={selectedSatId}
+            onSelect={handleSelectSat}
+          />
+          <ConjunctionPanel
+            conjunctions={data?.conjunctions}
+          />
         </div>
-        <ManeuverTimeline satellites={data?.satellites} timestamp={data?.timestamp} />
+
+        {/* ── Center: empty (3D scene shows through) ── */}
+        <div style={{ pointerEvents: 'none' }} />
+
+        {/* ── Right: Sat Info + Metrics ── */}
+        <div className="right-panels">
+          <SatelliteInfoPanel satellite={selectedSat} />
+          <MetricsPanel data={data} metrics={metrics} />
+        </div>
+
+        {/* ── Bottom: Charts + Bullseye + Fuel + Timeline ── */}
+        <div className="bottom-panels">
+          <div className="float-panel" style={{ flex: '0 0 200px' }}>
+            <div className="panel-header"><span>Bullseye</span></div>
+            <div className="panel-body" style={{ padding: 0 }}>
+              <BullseyePlot
+                conjunctions={data?.conjunctions}
+                selectedId={selectedSatId}
+              />
+            </div>
+          </div>
+
+          <div className="float-panel" style={{ flex: '0 0 280px' }}>
+            <div className="panel-header"><span>Fuel Gauges</span></div>
+            <div className="panel-body" style={{ padding: 0 }}>
+              <FuelGauges satellites={data?.satellites} />
+            </div>
+          </div>
+
+          <div className="float-panel" style={{ flex: 1 }}>
+            <div className="panel-header"><span>Evaluation Graphs</span></div>
+            <div className="panel-body" style={{ padding: 0 }}>
+              <ChartsPanel metrics={metrics} />
+            </div>
+          </div>
+
+          <ManeuverTimeline maneuvers={maneuvers} />
+        </div>
       </div>
     </div>
   );
