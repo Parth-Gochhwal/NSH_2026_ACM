@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
@@ -145,19 +146,23 @@ def _process_visualization_snapshot(sim: SimulationManager) -> dict:
         current_dt = sim.sim_start_dt + timedelta(seconds=sim.sim_time)
         timestamp_str = current_dt.isoformat().replace("+00:00", "Z")
 
-        # Build Satellites
-        sats = []
-        for sat in sim.satellites.values():
-            lat, lon, alt = eci_to_geodetic(sat.position, sim.sim_time)
-            sats.append(
+        # Build Satellites — batch geodetic conversion
+        sat_list = list(sim.satellites.values())
+        if sat_list:
+            sat_positions = np.array([s.position for s in sat_list])
+            sat_geodetic = eci_to_geodetic_batch(sat_positions, sim.sim_time)
+            sats = [
                 {
-                    "id": sat.sat_id,
-                    "lat": round(lat, 4),
-                    "lon": round(lon, 4),
-                    "fuel_kg": round(sat.fuel_mass, 2),
-                    "status": sat.status.name,
+                    "id": sat_list[i].sat_id,
+                    "lat": round(float(sat_geodetic[i, 0]), 4),
+                    "lon": round(float(sat_geodetic[i, 1]), 4),
+                    "fuel_kg": round(sat_list[i].fuel_mass, 2),
+                    "status": sat_list[i].status.name,
                 }
-            )
+                for i in range(len(sat_list))
+            ]
+        else:
+            sats = []
 
         # Build Flattened Debris Cloud
         positions_ecef = sim.get_debris_positions()
@@ -234,8 +239,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     sim = SimulationManager.get_instance()
     sim.init_constellation(satellites, debris_states, debris_ids)
 
-    sim.auto_tick = True
-
     await sim.start()
 
     logger.info(
@@ -273,6 +276,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(GZipMiddleware, minimum_size=500)
+
+# Serve built frontend if available (Docker production)
+if os.path.exists("frontend/dist"):
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/static", StaticFiles(directory="frontend/dist", html=True), name="static")
 
 
 # ======================================================================

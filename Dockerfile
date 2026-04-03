@@ -23,10 +23,9 @@ RUN pip3 install --no-cache-dir -r backend/requirements.txt
 # Copy the rest of the application
 COPY . .
 
-# Build the frontend (example using Vite)
+# Build the frontend
 WORKDIR /app/frontend
-# Note: npm install and build will be added once frontend code exists
-# RUN npm install && npm run build
+RUN npm ci --omit=dev && npm run build
 
 # Finalize setup
 WORKDIR /app

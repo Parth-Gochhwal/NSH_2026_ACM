@@ -251,10 +251,12 @@ def eci_to_geodetic_batch(
     lat = np.arctan2(z_ecef, p * (1.0 - WGS84_E2))
 
     for _ in range(4):
-        N = WGS84_A / np.sqrt(1.0 - WGS84_E2 * np.sin(lat)**2)
-        lat = np.arctan2(z_ecef + N * WGS84_E2 * np.sin(lat), p)
+        sin_lat = np.sin(lat)
+        N = WGS84_A / np.sqrt(1.0 - WGS84_E2 * sin_lat**2)
+        lat = np.arctan2(z_ecef + N * WGS84_E2 * sin_lat, p)
 
-    N = WGS84_A / np.sqrt(1.0 - WGS84_E2 * np.sin(lat)**2)
+    sin_lat = np.sin(lat)
+    N = WGS84_A / np.sqrt(1.0 - WGS84_E2 * sin_lat**2)
     alt = p / np.cos(lat) - N
 
     lat_deg = np.degrees(lat)

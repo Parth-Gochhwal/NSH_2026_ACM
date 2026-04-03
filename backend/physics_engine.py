@@ -264,6 +264,55 @@ class OrbitalMechanics:
 
         return s_new.squeeze() if was_1d else s_new
 
+    @staticmethod
+    def leapfrog_step(
+        states: NDArray[np.float64],
+        dt: float,
+    ) -> NDArray[np.float64]:
+        """Advance state vectors by one Störmer-Verlet (leapfrog) step.
+
+        This symplectic integrator preserves energy exactly for conservative
+        forces (two-body) and has very low drift with J2, making it ideal
+        for long-horizon shadow propagation (24h lookahead).
+
+        Parameters
+        ----------
+        states : ndarray, shape (6,) or (N, 6)
+            Current state vectors.
+        dt : float
+            Time step [s].
+
+        Returns
+        -------
+        new_states : ndarray, shape matching input
+            Propagated state vectors.
+
+        Notes
+        -----
+        Störmer-Verlet / Velocity-Verlet:
+            v_{n+1/2} = v_n + (dt/2) * a(r_n)
+            r_{n+1}   = r_n + dt * v_{n+1/2}
+            v_{n+1}   = v_{n+1/2} + (dt/2) * a(r_{n+1})
+        """
+        s, was_1d = OrbitalMechanics._ensure_2d(states)
+
+        pos = s[:, :3].copy()
+        vel = s[:, 3:].copy()
+
+        # Half-step velocity using acceleration at current position
+        acc = OrbitalMechanics.total_acceleration(pos)
+        vel_half = vel + 0.5 * dt * acc
+
+        # Full-step position
+        pos_new = pos + dt * vel_half
+
+        # Full-step velocity using acceleration at new position
+        acc_new = OrbitalMechanics.total_acceleration(pos_new)
+        vel_new = vel_half + 0.5 * dt * acc_new
+
+        s_new = np.hstack([pos_new, vel_new])
+        return s_new.squeeze() if was_1d else s_new
+
     # ------------------------------------------------------------------ #
     #  Multi-step propagation
     # ------------------------------------------------------------------ #

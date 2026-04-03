@@ -53,6 +53,7 @@ from backend.constants import (
     LOOKAHEAD_HORIZON_S,
 )
 from backend.frame_utils import compute_rtn_matrix
+from backend.models import SatelliteStatus
 from backend.ground_station import (
     GroundStation,
     LOSWindow,
@@ -327,6 +328,25 @@ class MissionPlanner:
                     maneuver.evasion_burn_time,
                     np.linalg.norm(maneuver.evasion_dv_eci),
                 )
+
+        # Step 3: EOL graveyard deorbit scheduling
+        if satellites:
+            for sat_id, sat_obj in satellites.items():
+                if not hasattr(sat_obj, 'is_eol'):
+                    continue
+                if sat_obj.is_eol and sat_obj.status != SatelliteStatus.DEORBITED:
+                    eol_maneuver = self._plan_eol_deorbit(
+                        sat_obj=sat_obj,
+                        current_sim_time=current_sim_time,
+                        sim_start_dt=sim_start_dt,
+                    )
+                    if eol_maneuver is not None:
+                        maneuvers.append(eol_maneuver)
+                        audit_logger.info(
+                            "MISSION_PLANNER | EOL DEORBIT scheduled for %s | dv=%.6f km/s",
+                            sat_id,
+                            np.linalg.norm(eol_maneuver.evasion_dv_eci),
+                        )
 
         return maneuvers
 
@@ -678,6 +698,88 @@ class MissionPlanner:
                 break  # Cannot escalate further
 
         return False, maneuver  # All iterations failed
+
+    # ---------------------------------------------------------------- #
+    #  EOL Graveyard Deorbit
+    # ---------------------------------------------------------------- #
+
+    def _plan_eol_deorbit(
+        self,
+        sat_obj,
+        current_sim_time: float,
+        sim_start_dt: datetime,
+    ) -> Optional[PlannedManeuver]:
+        """Schedule a retrograde deorbit burn for EOL satellites.
+
+        The booklet requires: if fuel reserves drop to 5%, schedule a
+        final maneuver to move the satellite into a safe graveyard orbit.
+
+        Uses a retrograde (negative transverse) burn to lower perigee,
+        allowing natural atmospheric drag to handle the rest.
+        """
+        if not sat_obj.is_eol or sat_obj.status == SatelliteStatus.DEORBITED:
+            return None
+
+        # Already planned for this satellite?
+        pair_key = (sat_obj.sat_id, "EOL_DEORBIT")
+        if pair_key in self._planned_pairs:
+            return None
+        self._planned_pairs.add(pair_key)
+
+        # Compute max possible Δv from remaining fuel
+        remaining_dv = min(
+            sat_obj.fuel_mass * EXHAUST_VELOCITY / max(sat_obj.total_mass, 1.0),
+            MAX_DELTA_V_KMS,
+        )
+
+        if remaining_dv < 0.0005:  # < 0.5 m/s — too little to bother
+            return None
+
+        # Schedule burn 60s from now (after signal delay + margin)
+        burn_time = current_sim_time + SIGNAL_DELAY_S + 50.0
+
+        # Propagate satellite to burn time
+        time_to_burn = burn_time - current_sim_time
+        steps_to_burn = max(1, int(time_to_burn / 10.0))
+        dt_per_step = time_to_burn / steps_to_burn
+        sat_state_at_burn = OrbitalMechanics.propagate(
+            sat_obj.state, dt=dt_per_step, steps=steps_to_burn
+        )
+
+        # Retrograde burn (negative transverse) to lower perigee
+        dv_rtn = np.array([0.0, -remaining_dv, 0.0], dtype=np.float64)
+        M_rtn = compute_rtn_matrix(sat_state_at_burn[:3], sat_state_at_burn[3:])
+        dv_eci = M_rtn @ dv_rtn
+
+        # Create a dummy RiskEntry for the maneuver
+        from backend.mission_propagator import RiskEntry
+        dummy_risk = RiskEntry(
+            tca_epoch=burn_time,
+            sat_id=sat_obj.sat_id,
+            debris_id="GRAVEYARD",
+            miss_distance_km=0.0,
+            sat_index=-1,
+            debris_index=-1,
+        )
+
+        maneuver = PlannedManeuver(
+            sat_id=sat_obj.sat_id,
+            risk=dummy_risk,
+            evasion_burn_time=burn_time,
+            evasion_dv_eci=dv_eci,
+            recovery_burn_time=burn_time + 1.0,  # no recovery for EOL
+            recovery_dv_eci=np.zeros(3, dtype=np.float64),  # no recovery
+            upload_window=None,
+        )
+
+        audit_logger.info(
+            "EOL_DEORBIT | sat=%s | dv=%.6f km/s | burn_time=%.1f",
+            sat_obj.sat_id,
+            remaining_dv,
+            burn_time,
+        )
+
+        return maneuver
 
     # ---------------------------------------------------------------- #
     #  LOS window search

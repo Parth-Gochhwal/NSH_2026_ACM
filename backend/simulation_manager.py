@@ -23,11 +23,11 @@ Hackathon: National Space Hackathon 2026
 from __future__ import annotations
 
 import asyncio
+import heapq
 import logging
 import math
 import threading
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from dateutil.parser import isoparse
@@ -38,6 +38,7 @@ from numpy.typing import NDArray
 
 from backend.constants import (
     COLLISION_THRESHOLD_KM,
+    EXHAUST_VELOCITY,
     M_DRY,
     M_FUEL_INITIAL,
     MAX_DELTA_V_KMS,
@@ -147,8 +148,9 @@ class SimulationManager:
         self.conjunction_mgr = ConjunctionManager()
         self.active_conjunctions: list[ConjunctionEvent] = []
 
-        # Command queue bounded to prevent memory exhaustion
-        self._command_queue: deque[ScheduledBurn] = deque(maxlen=1000)
+        # Command queue — heapq for O(log N) insert/drain
+        self._command_heap: list = []  # (execute_at, counter, ScheduledBurn)
+        self._heap_counter: int = 0    # tie-break for stable ordering
 
         # Booklet Grader Compatibility
         self.sim_start_dt: datetime = datetime(
@@ -161,7 +163,13 @@ class SimulationManager:
         # Mission Planner
         self.mission_planner: Optional[MissionPlanner] = None
         self._planner_last_run: float = -1e9  # sim_time of last planner run
-        self._planner_interval_s: float = 300.0  # run planner every 5 min sim-time
+        self._planner_interval_s: float = 600.0  # run planner every 10 min sim-time
+        self._planner_last_wall_time: float = -1e9  # wall-clock throttle
+
+        # Pre-allocated state caches (set in init_constellation)
+        self._sat_ids_ordered: list[str] = []
+        self._sat_state_cache: Optional[NDArray[np.float64]] = None
+        self._combined_cache: Optional[NDArray[np.float64]] = None
 
         # Concurrency — threading.RLock for cross-thread safety and re-entrancy
         # (NumPy releases the GIL, keeping the event loop responsive)
@@ -215,7 +223,15 @@ class SimulationManager:
         self.sim_time = 0.0
         self.tick_count = 0
         self.active_conjunctions = []
-        self._command_queue.clear()
+
+        # Pre-allocate state caches for _tick()
+        n_sats = len(self.satellites)
+        n_debris = len(debris_ids)
+        self._sat_ids_ordered = list(self.satellites.keys())
+        self._sat_state_cache = np.zeros((n_sats, 6), dtype=np.float64)
+        self._combined_cache = np.zeros((n_sats + n_debris, 6), dtype=np.float64)
+        self._command_heap.clear()
+        self._heap_counter = 0
 
         # Initialise Mission Planner with ground stations
         try:
@@ -282,12 +298,12 @@ class SimulationManager:
             burn_dt = isoparse(burn_iso)
             execute_at = (burn_dt - self.sim_start_dt).total_seconds()
 
-            # Check delay / past
-            if execute_at < self.sim_time:
+            # Check delay / past — booklet mandates 10s signal delay
+            if execute_at < self.sim_time + SIGNAL_DELAY_S:
                 return "REJECTED", {
-                    "ground_station_los": False,
-                    "sufficient_fuel": False,
-                    "projected_mass_remaining_kg": projected_mass,
+                    "ground_station_los": True,
+                    "sufficient_fuel": True,
+                    "projected_mass_remaining_kg": float(round(projected_mass, 2)),
                 }
 
             # 2. Check magnitude
@@ -300,8 +316,8 @@ class SimulationManager:
 
             # 3. Mass deduction projection (Tsiolkovsky)
             # m0 = m_dry + fuel
-            m0 = sat.dry_mass_kg + projected_mass
-            m1 = m0 * math.exp(-dv_mag * 1000.0 / (sat.isp_s * 9.80665))
+            m0 = sat.dry_mass + projected_mass
+            m1 = m0 * math.exp(-dv_mag / EXHAUST_VELOCITY)
             consumed = m0 - m1
 
             projected_mass -= consumed
@@ -321,12 +337,13 @@ class SimulationManager:
                 )
             )
 
-        # Enqueue all if validation succeeds
+        # Enqueue all if validation succeeds (O(log N) per insert via heapq)
         for b in valid_burns:
-            self._command_queue.append(b)
-            # Sort queue to ensure execution order
-            self._command_queue = deque(
-                sorted(self._command_queue, key=lambda x: x.execute_at)
+            heapq.heappush(self._command_heap, (b.execute_at, self._heap_counter, b))
+            self._heap_counter += 1
+            audit_logger.info(
+                "MANEUVER_QUEUED | sat=%s | execute_at=%.1f | dv_mag=%.4f km/s",
+                sat_id, b.execute_at, float(np.linalg.norm(b.delta_v_eci)),
             )
 
         # Booklets requires validation block in response
@@ -342,9 +359,9 @@ class SimulationManager:
         """
         executed = 0
         while (
-            self._command_queue and self._command_queue[0].execute_at <= self.sim_time
+            self._command_heap and self._command_heap[0][0] <= self.sim_time
         ):
-            burn = self._command_queue.popleft()
+            _, _, burn = heapq.heappop(self._command_heap)
             sat = self.satellites.get(burn.sat_id)
             if sat is None:
                 continue
@@ -385,10 +402,10 @@ class SimulationManager:
 
         Steps:
         1. Drain command queue (apply mature burns)
-        2. Batch satellite + debris states into single array
+        2. Batch satellite + debris states into pre-allocated array
         3. RK4 propagation step
-        4. Write back states
-        5. Conjunction screening
+        4. Write back states + propagate nominal slots
+        5. Conjunction screening (KD-Tree every 6 ticks)
         6. Advance simulation clock
 
         Returns
@@ -398,19 +415,21 @@ class SimulationManager:
         # 1. Process pending commands
         maneuvers_executed = self._drain_command_queue()
 
-        # 2. Build combined state array
-        sat_ids = list(self.satellites.keys())
+        # 2. Build combined state array using pre-allocated caches
+        sat_ids = self._sat_ids_ordered
         n_sats = len(sat_ids)
         n_debris = len(self.debris_ids)
 
-        sat_states = np.array(
-            [self.satellites[sid].state for sid in sat_ids], dtype=np.float64
-        )
+        # Fill pre-allocated cache
+        for i, sid in enumerate(sat_ids):
+            self._sat_state_cache[i] = self.satellites[sid].state
 
         if self.debris_states is not None and n_debris > 0:
-            combined = np.vstack([sat_states, self.debris_states])
+            self._combined_cache[:n_sats] = self._sat_state_cache
+            self._combined_cache[n_sats:] = self.debris_states
+            combined = self._combined_cache
         else:
-            combined = sat_states
+            combined = self._sat_state_cache
 
         # 3. Propagate all objects in one vectorised RK4 step
         try:
@@ -425,9 +444,22 @@ class SimulationManager:
             if self.debris_states is not None and n_debris > 0:
                 self.debris_states[:] = combined_new[n_sats:]
 
-            # 5. Conjunction screening
+            # 4b. Propagate nominal slots (prevent station-keeping drift)
+            slot_sids = [sid for sid in sat_ids if self.satellites[sid].nominal_slot is not None]
+            if slot_sids:
+                slots = np.array(
+                    [self.satellites[sid].nominal_slot for sid in slot_sids],
+                    dtype=np.float64,
+                )
+                new_slots = self.engine.rk4_step(slots, self.dt)
+                for j, sid in enumerate(slot_sids):
+                    self.satellites[sid].nominal_slot[:] = new_slots[j]
+
+            # 5. Conjunction screening — rebuild KD-Tree every 6 ticks (60s)
+            REBUILD_INTERVAL = 6
             if self.debris_states is not None and n_sats > 0 and n_debris > 0:
-                self.conjunction_mgr.build_index(self.debris_states[:, :3])
+                if self.tick_count % REBUILD_INTERVAL == 0:
+                    self.conjunction_mgr.build_index(self.debris_states[:, :3])
                 self.active_conjunctions = self.conjunction_mgr.screen_conjunctions(
                     sat_positions=combined_new[:n_sats, :3],
                     sat_ids=sat_ids,
@@ -436,6 +468,17 @@ class SimulationManager:
                     sat_velocities=combined_new[:n_sats, 3:],
                     debris_velocities=self.debris_states[:, 3:],
                 )
+
+                # Log conjunction alerts
+                if self.active_conjunctions:
+                    audit_logger.warning(
+                        "CONJUNCTION_ALERT | count=%d | closest=%.3f km | sat=%s | deb=%s | sim_time=%.1f",
+                        len(self.active_conjunctions),
+                        self.active_conjunctions[0].miss_distance_km,
+                        self.active_conjunctions[0].sat_id,
+                        self.active_conjunctions[0].debris_id,
+                        self.sim_time,
+                    )
         except Exception as e:
             audit_logger.critical("Physics engine error during tick: %s", e)
             self.is_running = False
@@ -468,6 +511,11 @@ class SimulationManager:
         with self._data_lock:
             collisions_detected = len(self.active_conjunctions)
 
+        audit_logger.info(
+            "STEP_COMPLETE | step_s=%.0f | ticks=%d | collisions=%d | maneuvers=%d | sim_time=%.1f",
+            step_seconds, ticks_to_run, collisions_detected, total_maneuvers, self.sim_time,
+        )
+
         return collisions_detected, total_maneuvers
 
     # ---------------------------------------------------------------- #
@@ -479,6 +527,12 @@ class SimulationManager:
 
         Returns the number of maneuver burns queued.
         """
+        # Wall-clock throttle: min 5 real seconds between planner runs
+        PLANNER_MIN_WALL_INTERVAL_S = 5.0
+        wall_now = time.monotonic()
+        if wall_now - self._planner_last_wall_time < PLANNER_MIN_WALL_INTERVAL_S:
+            return 0
+
         # Step 1: Acquire lock briefly to copy/snapshot states
         with self._data_lock:
             if self.mission_planner is None:
@@ -491,6 +545,7 @@ class SimulationManager:
                 return 0
 
             self._planner_last_run = self.sim_time
+            self._planner_last_wall_time = wall_now
 
             sat_ids = list(self.satellites.keys())
             sat_states = np.array(
@@ -539,21 +594,18 @@ class SimulationManager:
                         dv = burn_data["deltaV_vector"]
                         dv_eci = np.array([dv["x"], dv["y"], dv["z"]], dtype=np.float64)
 
-                        self._command_queue.append(
-                            ScheduledBurn(
-                                sat_id=maneuver.sat_id,
-                                delta_v_eci=dv_eci,
-                                execute_at=execute_at,
-                                queued_at=current_sim_time,
-                            )
+                        burn = ScheduledBurn(
+                            sat_id=maneuver.sat_id,
+                            delta_v_eci=dv_eci,
+                            execute_at=execute_at,
+                            queued_at=current_sim_time,
                         )
+                        heapq.heappush(
+                            self._command_heap,
+                            (burn.execute_at, self._heap_counter, burn),
+                        )
+                        self._heap_counter += 1
                         queued += 1
-
-                # Re-sort the command queue
-                self._command_queue = deque(
-                    sorted(self._command_queue, key=lambda x: x.execute_at),
-                    maxlen=1000,
-                )
 
             if queued > 0:
                 audit_logger.info(
@@ -580,8 +632,12 @@ class SimulationManager:
         processed_count : int
         active_cdm_warnings : int
         """
-        self.sim_start_dt = isoparse(timestamp_iso)
-        self.sim_time = 0.0  # Reset simulation clock relative to new telemetry
+        new_dt = isoparse(timestamp_iso)
+        # Only update sim_start_dt on the first telemetry call (initialization)
+        # to avoid invalidating all scheduled burns
+        if self.sim_time == 0.0:
+            self.sim_start_dt = new_dt
+        # DO NOT reset sim_time — just update state vectors
 
         sat_update_count = 0
         debris_update_idx = []

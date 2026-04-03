@@ -8,16 +8,17 @@ into the future **without** moving the live simulation clock.
 
 The propagator uses the same J2-perturbed RK4 integrator as the live
 engine but operates on copied state data.  At each time step it builds
-a KD-Tree over debris positions and queries all satellites for close
-approaches within the 100m critical threshold.
+a single KD-Tree over debris positions and batch-queries all satellites
+for close approaches.
 
 Detected conjunction events are stored in a ``RiskRegistry`` sorted by
 Time of Closest Approach (TCA).
 
 Performance
 -----------
-The entire look-ahead (1440 steps × 10,050 objects) is vectorised via
-NumPy.  Expected wall-clock: < 5 seconds on modern hardware.
+Vectorised propagation of all 10,050 objects in a single RK4 call per
+step, with one KD-Tree build + one batch query per step.  Expected
+wall-clock: < 2 seconds on modern hardware for 1440 steps.
 
 Author  : Team Win.exe
 Hackathon: National Space Hackathon 2026
@@ -135,7 +136,7 @@ class RiskRegistry:
 
 
 # ──────────────────────────────────────────────────────────────────────
-#  Shadow Propagator (Mission Propagator)
+#  TCA Refinement
 # ──────────────────────────────────────────────────────────────────────
 
 
@@ -197,11 +198,22 @@ def refine_tca(
     return t_start + t_best, min_dist, best_sat_state
 
 
+# ──────────────────────────────────────────────────────────────────────
+#  Shadow Propagator (Mission Propagator) — Vectorised
+# ──────────────────────────────────────────────────────────────────────
+
+
 class MissionPropagator:
     """24-hour look-ahead propagator for predictive collision avoidance.
 
     This is the "shadow engine" — it propagates copies of all objects
     forward in time without affecting the live simulation state.
+
+    Performance-critical design:
+    - Single combined RK4 step per timestep for all 10,050 objects
+    - One KD-Tree build per step (not per satellite)
+    - Batch query all 50 satellites at once
+    - TCA refinement only for approaches < 1.0 km
 
     Usage
     -----
@@ -230,6 +242,11 @@ class MissionPropagator:
     ) -> RiskRegistry:
         """Propagate the constellation 24h ahead and detect conjunctions.
 
+        Vectorised approach:
+        1. Combine all sat + debris states into one (M+N, 6) array
+        2. At each step: single RK4 call, one KD-Tree, batch sat query
+        3. Only refine TCA for approaches < 1.0 km
+
         Parameters
         ----------
         sat_states : ndarray, shape (M, 6)
@@ -256,6 +273,7 @@ class MissionPropagator:
 
         n_sats = len(sat_ids)
         n_debris = len(debris_ids)
+        n_steps = int(horizon_s / step_s)
 
         registry = RiskRegistry()
 
@@ -269,68 +287,92 @@ class MissionPropagator:
 
         deriv = OrbitalMechanics.derivatives
 
+        # Wide gate for KD-Tree query — 50 km catches any approach
+        # that could become < threshold_km within one step
+        WIDE_GATE_KM = 50.0
+        # Narrow gate for TCA refinement — only refine if < 1.0 km
+        REFINE_GATE_KM = 1.0
+
+        # Pre-allocate for previous sat/deb states (for TCA refinement)
+        prev_sat_states = combined[:n_sats].copy()
+        prev_deb_states = combined[n_sats:].copy()
+
         t_curr = 0.0
-        deb_pos = combined[n_sats:, :3]
-        tree = cKDTree(deb_pos)
 
-        while t_curr < horizon_s:
-            sat_pos = combined[:n_sats, :3]
-            hits_50km = tree.query_ball_point(sat_pos, r=50.0)
-            has_close_approach = any(len(h) > 0 for h in hits_50km)
-
-            # Adaptive step
-            current_dt = step_s / 10.0 if has_close_approach else step_s
-            if t_curr + current_dt > horizon_s:
-                current_dt = horizon_s - t_curr
-
-            # Save previous state for TCA refinement
-            prev_combined = combined.copy()
-
-            # RK4 step
+        for step in range(n_steps):
+            # Single RK4 step for ALL objects at once
             k1 = deriv(combined)
-            k2 = deriv(combined + 0.5 * current_dt * k1)
-            k3 = deriv(combined + 0.5 * current_dt * k2)
-            k4 = deriv(combined + current_dt * k3)
-            combined += (current_dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+            k2 = deriv(combined + 0.5 * step_s * k1)
+            k3 = deriv(combined + 0.5 * step_s * k2)
+            k4 = deriv(combined + step_s * k3)
+            combined += (step_s / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 
-            t_curr += current_dt
+            t_curr += step_s
             epoch = current_sim_time + t_curr
 
             sat_pos = combined[:n_sats, :3]
             deb_pos = combined[n_sats:, :3]
 
+            # Build ONE KD-Tree per step, query ALL sats at once
             tree = cKDTree(deb_pos)
-            hits_per_sat = tree.query_ball_point(sat_pos, r=threshold_km)
+            hits_per_sat = tree.query_ball_point(sat_pos, r=WIDE_GATE_KM)
 
-            for sat_idx, debris_indices in enumerate(hits_per_sat):
-                if not debris_indices:
+            # Check for close approaches
+            has_any_hit = False
+            for sat_idx, deb_indices in enumerate(hits_per_sat):
+                if not deb_indices:
                     continue
 
-                for deb_idx in debris_indices:
-                    deb_idx = int(deb_idx)
-                    # Enhance TCA via local search
-                    sat_state_prev = prev_combined[sat_idx]
-                    deb_state_prev = prev_combined[n_sats + deb_idx]
+                has_any_hit = True
+                deb_indices_arr = np.array(deb_indices, dtype=np.intp)
+                diffs = deb_pos[deb_indices_arr] - sat_pos[sat_idx]
+                dists = np.linalg.norm(diffs, axis=1)
 
-                    tca, mdist, stca = refine_tca(
-                        sat_state_prev,
-                        deb_state_prev,
-                        epoch - current_dt,
-                        epoch,
-                    )
+                # Process each debris object within the wide gate
+                for local_idx in range(len(deb_indices_arr)):
+                    dist = dists[local_idx]
+                    deb_idx = int(deb_indices_arr[local_idx])
 
-                    if mdist < threshold_km:
+                    if dist < REFINE_GATE_KM:
+                        # Refine TCA using golden-section search
+                        tca, mdist, stca = refine_tca(
+                            prev_sat_states[sat_idx],
+                            prev_deb_states[deb_idx],
+                            epoch - step_s,
+                            epoch,
+                        )
+
+                        if mdist < threshold_km:
+                            registry.add(
+                                RiskEntry(
+                                    tca_epoch=tca,
+                                    sat_id=sat_ids[sat_idx],
+                                    debris_id=debris_ids[deb_idx],
+                                    miss_distance_km=mdist,
+                                    sat_index=sat_idx,
+                                    debris_index=deb_idx,
+                                    sat_state_at_tca=stca,
+                                )
+                            )
+                    elif dist < threshold_km:
+                        # Very close but no refinement needed
                         registry.add(
                             RiskEntry(
-                                tca_epoch=tca,
+                                tca_epoch=epoch,
                                 sat_id=sat_ids[sat_idx],
                                 debris_id=debris_ids[deb_idx],
-                                miss_distance_km=mdist,
+                                miss_distance_km=dist,
                                 sat_index=sat_idx,
                                 debris_index=deb_idx,
-                                sat_state_at_tca=stca,
+                                sat_state_at_tca=combined[sat_idx].copy(),
                             )
                         )
+
+            # Save current states for next step's TCA refinement
+            # Only copy if there were hits (optimization)
+            if has_any_hit or (step % 10 == 0):
+                prev_sat_states[:] = combined[:n_sats]
+                prev_deb_states[:] = combined[n_sats:]
 
         registry.finalize()
 

@@ -1,0 +1,46 @@
+﻿........................F...F........................................... [ 51%]
+..F......F.............F.F.........................................      [100%]
+================================== FAILURES ===================================
+_________________ TestJ2Acceleration.test_j2_magnitude_order __________________
+tests\Complete_test_suite.py:255: in test_j2_magnitude_order
+    assert (
+E   AssertionError: J2/two-body ratio 1.51e-03 outside expected [1e-6, 1e-4]
+E   assert 0.0001 > 0.0015073632744252812
+_______________ TestRK4Propagation.test_energy_conservation_24h _______________
+tests\Complete_test_suite.py:305: in test_energy_conservation_24h
+    assert rel_err < 1e-6, f"24h energy drift {rel_err:.2e} exceeds 1e-6"
+E   AssertionError: 24h energy drift 7.58e-05 exceeds 1e-6
+E   assert 7.575527467653016e-05 < 1e-06
+__________ TestGroundStations.test_ecef_positions_on_earths_surface ___________
+tests\Complete_test_suite.py:826: in test_ecef_positions_on_earths_surface
+    assert (
+E   AssertionError: GS-002 ECEF radius 6358.05 km off Earth surface
+E   assert (6378.137 - 10.0) < 6358.049348729138
+______ TestAPIContractCompliance.test_maneuver_response_scheduled_status ______
+tests\Complete_test_suite.py:910: in test_maneuver_response_scheduled_status
+    assert status == "SCHEDULED"
+E   AssertionError: assert 'REJECTED' == 'SCHEDULED'
+E     
+E     - SCHEDULED
+E     + REJECTED
+___________ TestSimulationManager.test_telemetry_rejects_non_finite ___________
+tests\Complete_test_suite.py:1167: in test_telemetry_rejects_non_finite
+    r=Vector3D(x=float("nan"), y=0.0, z=0.0),
+      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   pydantic_core._pydantic_core.ValidationError: 1 validation error for Vector3D
+E   x
+E     Input should be a finite number [type=finite_number, input_value=nan, input_type=float]
+E       For further information visit https://errors.pydantic.dev/2.6/v/finite_number
+__________ TestSimulationManager.test_maneuver_execution_after_step ___________
+tests\Complete_test_suite.py:1206: in test_maneuver_execution_after_step
+    sim._command_queue.append(burn)
+    ^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'SimulationManager' object has no attribute '_command_queue'
+=========================== short test summary info ===========================
+FAILED tests/Complete_test_suite.py::TestJ2Acceleration::test_j2_magnitude_order
+FAILED tests/Complete_test_suite.py::TestRK4Propagation::test_energy_conservation_24h
+FAILED tests/Complete_test_suite.py::TestGroundStations::test_ecef_positions_on_earths_surface
+FAILED tests/Complete_test_suite.py::TestAPIContractCompliance::test_maneuver_response_scheduled_status
+FAILED tests/Complete_test_suite.py::TestSimulationManager::test_telemetry_rejects_non_finite
+FAILED tests/Complete_test_suite.py::TestSimulationManager::test_maneuver_execution_after_step
+6 failed, 133 passed in 18.46s
